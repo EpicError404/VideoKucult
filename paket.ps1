@@ -33,7 +33,7 @@ try {
 } finally { $zip.Dispose() }
 Move-Item $bundle $name -Force
 if ($GitHub) {
-    $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes((Resolve-Path $name).Path)))).Replace('-','').ToLowerInvariant()
     Set-Content -Encoding ascii -Path "$name.sha256" -Value "$hash  $name"
 }
 Write-Output "Total with FFmpeg: $size bytes"
