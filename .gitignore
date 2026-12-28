@@ -1,4 +1,6 @@
 /target
 /dist/*.exe
 /dist/README.md
-/VideoKucult.zip
+/VideoKucult*.zip
+/VideoKucult*.zip.sha256
+/dist/ffmpeg-kur.cmd

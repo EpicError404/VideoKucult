@@ -84,7 +84,7 @@ impl Settings {
         }
         f.join(",")
     }
-    fn encode(&self, c: &mut Command, seconds: f64) -> Result<()> {
+    fn encode(&self, c: &mut Command, seconds: f64, compatibility: bool) -> Result<()> {
         let encoder = [
             ["libx264", "libx265", "libaom-av1"],
             ["h264_nvenc", "hevc_nvenc", "av1_nvenc"],
@@ -104,13 +104,24 @@ impl Settings {
         if self.device == 0 {
             if self.codec == 2 {
                 c.args(["-cpu-used", "6", "-row-mt", "1"]);
+            } else if compatibility {
+                c.args(["-threads:v", "2", "-preset", "veryfast"]);
             } else {
                 c.args(["-preset", "fast"]);
             }
         }
+        if self.codec == 1 && matches!(self.format, 0 | 2) {
+            c.args(["-tag:v", "hvc1"]);
+        }
         let audio = [128, 192, 0, 0][self.audio];
         if self.rate == 0 {
-            let q = ([19, 23, 28][self.quality] + if self.codec == 2 { 8 } else { 0 }).to_string();
+            // CRF scales differ between software encoders; hardware uses its own quality controls.
+            let levels = match (self.device, self.codec) {
+                (0, 1) => [23, 28, 32],
+                (_, 2) => [27, 31, 36],
+                _ => [19, 23, 28],
+            };
+            let q = levels[self.quality].to_string();
             match self.device {
                 0 => {
                     c.args(["-crf", &q]);
@@ -194,25 +205,134 @@ fn run(
         .arg(input)
         .output()
         .map_err(|e| e.to_string())?;
-    let total = duration(&String::from_utf8_lossy(&probe.stderr)).unwrap_or(0.);
+    let info = String::from_utf8_lossy(&probe.stderr);
+    let total = duration(&info).unwrap_or(0.);
     let mut seconds = (total - s.start as f64).max(0.);
-    let mut c = command(bin);
-    if s.start > 0 {
-        c.arg("-ss").arg(s.start.to_string());
-    }
-    c.arg("-i").arg(input);
     if s.length > 0 {
         seconds = if total > 0. {
             seconds.min(s.length as f64)
         } else {
             s.length as f64
         };
-        c.arg("-t").arg(s.length.to_string());
     }
     if total > 0. && seconds <= 0. {
         return Err("Başlangıç video süresini aşıyor.".into());
     }
-    s.encode(&mut c, seconds)?;
+    let repaired = out.with_file_name("color-repair.mkv");
+    let attempt = |mode| {
+        let source = if mode == Mode::RepairColor {
+            update(0, "Geçersiz renk bilgisi düzeltiliyor…".into());
+            // The decoder reads the matrix from the bitstream before video filters run.
+            // Clear the invalid tag without guessing a new matrix or re-encoding pixels.
+            let mut copy = command(bin);
+            copy.arg("-i").arg(input).args(["-map", "0:V:0"]);
+            if s.audio != 3 {
+                copy.args(["-map", "0:a:0?"]);
+            }
+            copy.args(["-c", "copy", "-colorspace:v", "unknown"]);
+            if let Some(filter) = color_filter(&info) {
+                copy.args(["-bsf:v", filter]);
+            }
+            execute(copy, &repaired, total, cancel, &|p, _| {
+                update(0, format!("Renk bilgisi düzeltiliyor: %{p}"));
+            })?;
+            repaired.as_path()
+        } else {
+            input
+        };
+        let compatibility = mode == Mode::LowResource;
+        let mut c = command(bin);
+        if compatibility {
+            update(0, "H.264 uyumluluk modunda yeniden deneniyor…".into());
+            c.args(["-filter_threads", "1", "-threads:v", "2"]);
+        }
+        if s.start > 0 {
+            c.arg("-ss").arg(s.start.to_string());
+        }
+        c.arg("-i").arg(source);
+        if s.length > 0 {
+            c.arg("-t").arg(s.length.to_string());
+        }
+        s.encode(&mut c, seconds, compatibility)?;
+        execute(c, out, seconds, cancel, &update)
+    };
+    let result = with_retry(s, out, cancel, attempt);
+    let _ = fs::remove_file(repaired);
+    result
+}
+
+fn color_filter(info: &str) -> Option<&'static str> {
+    let codec = info
+        .lines()
+        .filter(|line| !line.contains("(attached pic)"))
+        .find_map(|line| line.split_once("Video: "))?
+        .1
+        .split([',', ' '])
+        .next()?;
+    match codec {
+        "h264" => Some("h264_metadata=matrix_coefficients=2"),
+        "hevc" => Some("hevc_metadata=matrix_coefficients=2"),
+        "av1" => Some("av1_metadata=matrix_coefficients=2"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    RepairColor,
+    LowResource,
+}
+
+fn with_retry(
+    s: &Settings,
+    out: &Path,
+    cancel: &AtomicBool,
+    attempt: impl Fn(Mode) -> Result<()>,
+) -> Result<()> {
+    let Err(first) = attempt(Mode::Normal) else {
+        return Ok(());
+    };
+    let encoder_error = first.contains("libx264")
+        && [
+            "Could not open encoder before EOF",
+            "Error while opening encoder",
+            "Error initializing output stream",
+        ]
+        .iter()
+        .any(|message| first.contains(message));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(first);
+    }
+    let (mode, reason) = if first.contains("Invalid color space") {
+        (
+            Mode::RepairColor,
+            "Geçersiz renk bilgisiyle karşılaşıldı. Renk onarımıyla dönüşüm tamamlanamadı.",
+        )
+    } else if s.device == 0 && s.codec == 0 && encoder_error {
+        (Mode::LowResource, "H.264 kodlayıcısı başlatılamadı.")
+    } else {
+        return Err(first);
+    };
+    // Only the private staging file may be removed; keep FFmpeg's -n protection.
+    if let Err(e) = fs::remove_file(out)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("{first}\nGeçici çıktı temizlenemedi: {e}"));
+    }
+    attempt(mode).map_err(|second| format!("{reason}\nSon hata: {second}\nİlk deneme: {first}"))
+}
+
+fn execute(
+    mut c: Command,
+    out: &Path,
+    seconds: f64,
+    cancel: &AtomicBool,
+    update: &impl Fn(u32, String),
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("İptal edildi".into());
+    }
     let mut child = c
         .args(["-loglevel", "error", "-nostats", "-progress", "pipe:1"])
         .arg(out)
@@ -348,10 +468,13 @@ pub fn batch(files: Vec<PathBuf>, s: Settings, cancel: Arc<AtomicBool>, tx: mpsc
         msg.push_str(" İşlem iptal edildi.");
     }
     if !errors.is_empty() {
-        msg.push_str(&format!("\n{}", errors[0]));
+        let summary = errors[0].lines().take(2).collect::<Vec<_>>().join("\n");
+        msg.push_str(&format!("\n{summary}"));
         let log = std::env::temp_dir().join(format!("videokucult-{}.log", std::process::id()));
         if fs::write(&log, errors.join("\n")).is_ok() {
-            msg.push_str(&format!("\nKayıt: {}", log.display()));
+            msg.push_str(&format!("\nAyrıntılı kayıt: {}", log.display()));
+        } else {
+            msg.push_str(&format!("\n{}", errors.join("\n")));
         }
     }
     let _ = tx.send(Event::Done(msg));
@@ -359,6 +482,182 @@ pub fn batch(files: Vec<PathBuf>, s: Settings, cancel: Arc<AtomicBool>, tx: mpsc
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_only_for_cpu_h264_startup_failure() {
+        let failure = "libx264: Could not open encoder before EOF";
+        for (device, codec, cancelled, message) in [
+            (1, 0, false, failure),
+            (0, 1, false, failure),
+            (0, 0, true, failure),
+            (0, 0, false, "Disk full"),
+        ] {
+            let s = Settings {
+                device,
+                codec,
+                ..Default::default()
+            };
+            let result = with_retry(&s, Path::new(""), &AtomicBool::new(cancelled), |retry| {
+                assert_eq!(retry, Mode::Normal);
+                Err(message.into())
+            });
+            assert_eq!(result, Err(message.to_owned()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires dist/ffmpeg.exe"]
+    fn real_h264_retry() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/ffmpeg.exe");
+        let dir = std::env::temp_dir().join(format!("vk-retry-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let out = dir.join("test.mp4");
+        let s = Settings {
+            quality: 2,
+            audio: 2,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let retried = std::cell::Cell::new(false);
+        let result = with_retry(&s, &out, &cancel, |retry| {
+            let mut c = command(&bin);
+            c.args(["-f", "lavfi", "-i", "testsrc=size=321x181:duration=0.4"]);
+            s.encode(&mut c, 0.4, retry == Mode::LowResource)?;
+            if retry == Mode::Normal {
+                c.args(["-preset", "deliberately-invalid"]);
+            } else {
+                retried.set(true);
+                assert!(!out.exists());
+            }
+            execute(c, &out, 0.4, &cancel, &|_, _| {})
+        });
+        let decoded = command(&bin)
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&out)
+            .args(["-map", "0:v:0", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&out);
+        fs::remove_dir(dir).unwrap();
+        result.unwrap();
+        assert!(retried.get() && decoded.status.success());
+    }
+
+    #[test]
+    #[ignore = "requires dist/ffmpeg.exe"]
+    fn invalid_color_space_is_repaired_before_encoding() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/ffmpeg.exe");
+        let dir = std::env::temp_dir().join(format!("vk-color-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let input = dir.join("invalid.mp4");
+        let out = dir.join("video.mp4");
+        let generated = command(&bin)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:duration=0.6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.6",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "libx264",
+                "-bsf:v",
+                "h264_metadata=matrix_coefficients=3",
+            ])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(generated.success());
+        let original = fs::read(&input).unwrap();
+        let s = Settings {
+            quality: 2,
+            audio: 2,
+            ..Default::default()
+        };
+        let repaired = std::cell::Cell::new(false);
+        let result = run(&bin, &input, &out, &s, &AtomicBool::new(false), |_, msg| {
+            if msg.contains("Geçersiz renk") {
+                repaired.set(true);
+            }
+        });
+        let decoded = command(&bin)
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&out)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(fs::read(&input).unwrap(), original);
+        fs::remove_file(input).unwrap();
+        let _ = fs::remove_file(out);
+        fs::remove_dir(dir).unwrap();
+        result.unwrap();
+        assert!(repaired.get() && decoded.status.success());
+    }
+
+    #[test]
+    #[ignore = "requires dist/ffmpeg.exe"]
+    fn cpu_codecs_produce_playable_mp4() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/ffmpeg.exe");
+        let dir = std::env::temp_dir().join(format!("vk-codecs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.mp4");
+        assert!(
+            command(&bin)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=640x360:duration=3",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=3",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac"
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (codec, name) in ["h264", "hevc", "av1"].iter().enumerate() {
+            let s = Settings {
+                codec,
+                quality: 2,
+                audio: 2,
+                ..Default::default()
+            };
+            let out = dir.join(format!("{name}.mp4"));
+            run(&bin, &source, &out, &s, &AtomicBool::new(false), |_, _| {}).unwrap();
+            let check = command(&bin)
+                .args(["-xerror", "-i"])
+                .arg(&out)
+                .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            let info = String::from_utf8_lossy(&check.stderr);
+            assert!(
+                check.status.success()
+                    && info.contains(&format!("Video: {name} "))
+                    && info.contains("Audio: aac"),
+                "{info}"
+            );
+            println!("{name}: {} bytes", out.metadata().unwrap().len());
+            fs::remove_file(out).unwrap();
+        }
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn read_duration() {
         assert_eq!(duration(" Duration: 01:02:03.50, start"), Some(3723.5));

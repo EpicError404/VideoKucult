@@ -1,0 +1,63 @@
+name: Windows
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag must match Cargo.toml' }
+      - name: Check formatting and lint
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Build Windows x64 and prepare release ZIP
+        run: ./paket.ps1 -GitHub
+      - name: Run unit and FFmpeg integration tests
+        run: cargo test --locked -- --include-ignored
+      - name: Stage tested release files
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-files
+          retention-days: 2
+          if-no-files-found: error
+          path: |
+            VideoKucult-Windows-x64.zip
+            VideoKucult-Windows-x64.zip.sha256
+            RELEASE.md
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-files
+      - name: Publish verified ZIP and SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check VideoKucult-Windows-x64.zip.sha256
+          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" VideoKucult-Windows-x64.zip VideoKucult-Windows-x64.zip.sha256 --verify-tag --title "Video Küçült $GITHUB_REF_NAME" --notes-file RELEASE.md

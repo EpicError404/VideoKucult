@@ -35,6 +35,17 @@ const SIZES: [(u32, u32); 8] = [
     (3840, 2160),
     (7680, 4320),
 ];
+fn select_codec(ui: &mut Ui, s: &mut Settings) {
+    ui.add_enabled_ui(s.format != 3, |ui| {
+        select(
+            ui,
+            "Video kodlayıcı",
+            &mut s.codec,
+            &["H.264", "H.265 / HEVC", "AV1"],
+        );
+    });
+}
+
 #[derive(Default)]
 struct App {
     logo: Option<TextureHandle>,
@@ -339,14 +350,7 @@ impl App {
                     {
                         s.codec = 2;
                     }
-                    col[1].add_enabled_ui(s.format != 3, |ui| {
-                        select(
-                            ui,
-                            "Video kodlayıcı",
-                            &mut s.codec,
-                            &["H.264", "H.265 / HEVC", "AV1"],
-                        );
-                    });
+                    select_codec(&mut col[1], s);
                 });
             }
             1 => {
@@ -392,6 +396,20 @@ impl App {
                         &mut s.audio,
                         &["128 kb/sn", "192 kb/sn", "Aynen kopyala", "Sesi kaldır"],
                     );
+                });
+                ui.columns(2, |col| {
+                    select_codec(&mut col[0], s);
+                    col[1].add_space(14.);
+                    let hint = if s.format == 3 {
+                        "WebM için AV1 seçili."
+                    } else {
+                        [
+                            "Eski cihazlarla geniş uyumluluk.",
+                            "Daha verimli sıkıştırma. Oynatıcı HEVC desteklemeli.",
+                            "Yüksek sıkıştırma. CPU ile kodlama daha uzun sürebilir.",
+                        ][s.codec]
+                    };
+                    caption(&mut col[1], hint);
                 });
                 if s.device > 0 {
                     caption(ui, "GPU kodlaması için uyumlu donanım ve sürücü gerekir.");
@@ -663,6 +681,7 @@ fn main() -> eframe::Result {
                 tab: 1,
                 custom: (1280, 720),
                 options: Settings {
+                    codec: 1,
                     quality: 2,
                     audio: 2,
                     value: 25,
